@@ -16,5 +16,5 @@ public record SubmitJobRequest(
         @NotBlank String type,
         @NotNull JsonNode payload,
         @Min(1) @Max(10) Integer maxAttempts,
-        @Min(0) Long delaySeconds) {
+        @Min(0) @Max(31_536_000) Long delaySeconds) {
 }

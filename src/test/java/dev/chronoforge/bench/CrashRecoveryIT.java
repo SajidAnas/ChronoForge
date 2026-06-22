@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.chronoforge.TestcontainersConfiguration;
 import dev.chronoforge.job.Job;
+import dev.chronoforge.job.JobStatus;
 import dev.chronoforge.job.JobStore;
 import dev.chronoforge.worker.JobWorker;
 import java.time.Instant;
@@ -62,7 +63,7 @@ class CrashRecoveryIT {
 
         // Wait for the visibility locks to expire, then the reaper reclaims them all.
         Thread.sleep(1500);
-        int reclaimed = store.reapExpired();
+        int reclaimed = store.reapExpired(0);
         assertThat(reclaimed).isEqualTo(jobCount);
 
         // A healthy worker drains the recovered jobs.
@@ -80,5 +81,25 @@ class CrashRecoveryIT {
 
         assertThat(success).isEqualTo(jobCount);
         assertThat(lost).isZero();
+    }
+
+    @Test
+    void reaperDeadLettersPoisonJobAtAttemptCap() {
+        Job j = new Job();
+        j.setId(UUID.randomUUID());
+        j.setType("email");
+        j.setPayload("{}");
+        j.setMaxAttempts(1);
+        j.setRunAfter(Instant.now());
+        store.insertIfAbsent(j);
+
+        // Claim with an already-expired lock (attempts -> 1 == max_attempts), then never complete it
+        // (models a payload that kills its worker every time). The reaper must dead-letter it.
+        assertThat(store.claimNext("crasher", -1)).isPresent();
+        int reclaimed = store.reapExpired(0);
+
+        assertThat(reclaimed).isEqualTo(1);
+        assertThat(store.findById(j.getId()).orElseThrow().getStatus())
+                .isEqualTo(JobStatus.DEAD_LETTERED);
     }
 }

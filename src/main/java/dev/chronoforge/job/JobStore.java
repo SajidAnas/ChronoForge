@@ -18,8 +18,10 @@ import org.springframework.stereotype.Repository;
  * <p>The claim is the heart of the system: a single atomic
  * {@code UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *}.
  * {@code SKIP LOCKED} lets many workers each grab a different row with no blocking and no
- * double-processing. The reaper reclaims rows whose visibility lock expired (a crashed worker),
- * which is what makes the system crash-safe.
+ * double-claim. Completion writes are fenced on the held lease (status + locked_by + locked_until)
+ * so a worker whose lease expired and was reclaimed cannot clobber the new owner. The reaper
+ * reclaims rows whose visibility lock expired (a crashed worker) and dead-letters them once attempts
+ * are exhausted, so a poison job that kills its worker still terminates.
  */
 @Repository
 public class JobStore {
@@ -29,6 +31,10 @@ public class JobStore {
             attempts, max_attempts, run_after, locked_until, locked_by,
             created_at, updated_at, started_at, completed_at
             """;
+
+    // A completion only applies if THIS worker still holds a live lease on the row.
+    private static final String LEASE_GUARD =
+            " AND status = 'RUNNING' AND locked_by = ? AND locked_until > now()";
 
     private static final String INSERT_SQL = """
             INSERT INTO jobs
@@ -56,9 +62,18 @@ public class JobStore {
             RETURNING %s
             """.formatted(COLUMNS);
 
+    // Reaper: reclaim crashed workers' jobs. Dead-letter once attempts are exhausted (so a poison
+    // job that repeatedly kills its worker still terminates), otherwise re-arm with a backoff so it
+    // is not instantly re-claimable (no tight crash loop, no starvation of other jobs).
     private static final String REAP_SQL = """
             UPDATE jobs
-            SET status = 'PENDING', locked_until = NULL, locked_by = NULL, updated_at = now()
+            SET status = CASE WHEN attempts >= max_attempts THEN 'DEAD_LETTERED' ELSE 'PENDING' END,
+                run_after = CASE WHEN attempts >= max_attempts
+                                 THEN run_after ELSE now() + make_interval(secs => ?) END,
+                completed_at = CASE WHEN attempts >= max_attempts THEN now() ELSE completed_at END,
+                error = CASE WHEN attempts >= max_attempts
+                             THEN 'reaped: worker crashed, max attempts exhausted' ELSE error END,
+                locked_until = NULL, locked_by = NULL, updated_at = now()
             WHERE status = 'RUNNING' AND locked_until < now()
             """;
 
@@ -66,22 +81,19 @@ public class JobStore {
             UPDATE jobs
             SET status = 'SUCCESS', result = ?::jsonb, completed_at = now(), updated_at = now(),
                 locked_until = NULL, locked_by = NULL
-            WHERE id = ?
-            """;
+            WHERE id = ?""" + LEASE_GUARD;
 
     private static final String MARK_RETRY_SQL = """
             UPDATE jobs
             SET status = 'PENDING', run_after = now() + make_interval(secs => ?),
                 error = ?, updated_at = now(), locked_until = NULL, locked_by = NULL
-            WHERE id = ?
-            """;
+            WHERE id = ?""" + LEASE_GUARD;
 
     private static final String MARK_TERMINAL_SQL = """
             UPDATE jobs
             SET status = ?, error = ?, completed_at = now(), updated_at = now(),
                 locked_until = NULL, locked_by = NULL
-            WHERE id = ?
-            """;
+            WHERE id = ?""" + LEASE_GUARD;
 
     private static final String FIND_BY_ID_SQL = "SELECT " + COLUMNS + " FROM jobs WHERE id = ?";
 
@@ -125,21 +137,28 @@ public class JobStore {
         return claimed.stream().findFirst();
     }
 
-    /** Reclaim jobs stuck in RUNNING past their visibility lock (crashed workers). Returns count. */
-    public int reapExpired() {
-        return jdbc.update(REAP_SQL);
+    /**
+     * Reclaim jobs stuck in RUNNING past their visibility lock (crashed workers). Re-armed jobs get
+     * {@code run_after = now() + requeueBackoffSeconds}; jobs at the attempt cap are dead-lettered.
+     * Returns the number of rows reclaimed.
+     */
+    public int reapExpired(int requeueBackoffSeconds) {
+        return jdbc.update(REAP_SQL, requeueBackoffSeconds);
     }
 
-    public void markSuccess(UUID id, String resultJson) {
-        jdbc.update(MARK_SUCCESS_SQL, resultJson, id);
+    /** Mark SUCCESS, only if {@code workerId} still holds the lease. Returns true iff it applied. */
+    public boolean markSuccess(UUID id, String workerId, String resultJson) {
+        return jdbc.update(MARK_SUCCESS_SQL, resultJson, id, workerId) == 1;
     }
 
-    public void markForRetry(UUID id, long delayMillis, String error) {
-        jdbc.update(MARK_RETRY_SQL, delayMillis / 1000.0, error, id);
+    /** Reschedule for retry, only if {@code workerId} still holds the lease. */
+    public boolean markForRetry(UUID id, String workerId, long delayMillis, String error) {
+        return jdbc.update(MARK_RETRY_SQL, delayMillis / 1000.0, error, id, workerId) == 1;
     }
 
-    public void markTerminalFailure(UUID id, JobStatus status, String error) {
-        jdbc.update(MARK_TERMINAL_SQL, status.name(), error, id);
+    /** Mark a terminal failure (FAILED/DEAD_LETTERED), only if {@code workerId} holds the lease. */
+    public boolean markTerminalFailure(UUID id, String workerId, JobStatus status, String error) {
+        return jdbc.update(MARK_TERMINAL_SQL, status.name(), error, id, workerId) == 1;
     }
 
     public Optional<Job> findById(UUID id) {

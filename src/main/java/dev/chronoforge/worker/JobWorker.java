@@ -28,8 +28,9 @@ import org.springframework.stereotype.Component;
 /**
  * The worker engine. Each poll-loop runs on a virtual thread and repeatedly:
  * claim a job (SKIP LOCKED) -> run its handler (bounded by a timeout) -> mark success, schedule a
- * retry, or dead-letter. Poll loops only start when the role includes "worker"; {@link #processOne}
- * is always callable (used directly by tests).
+ * retry, or dead-letter. Completion writes are fenced on the held lease, so a worker that lost its
+ * lease (e.g. its job was reaped) cannot clobber the new owner. Poll loops only start when the role
+ * includes "worker"; {@link #processOne} is always callable (used directly by tests).
  */
 @Component
 public class JobWorker implements SmartLifecycle {
@@ -63,7 +64,7 @@ public class JobWorker implements SmartLifecycle {
         this.handlerExecutor = Executors.newVirtualThreadPerTaskExecutor();
     }
 
-    /** Claim and process a single job. Returns true iff a job was claimed. */
+    /** Claim and process a single job as {@code workerId}. Returns true iff a job was claimed. */
     public boolean processOne(String workerId) {
         Optional<Job> claimed = store.claimNext(workerId, props.getWorker().getVisibilityTimeoutSeconds());
         if (claimed.isEmpty()) {
@@ -72,45 +73,65 @@ public class JobWorker implements SmartLifecycle {
         Job job = claimed.get();
         Optional<JobHandler> handler = registry.get(job.getType());
         if (handler.isEmpty()) {
-            store.markTerminalFailure(job.getId(), JobStatus.FAILED, "no handler for type: " + job.getType());
-            meters.counter("chronoforge.jobs", "outcome", "failed").increment();
+            recordTerminal(job, workerId, JobStatus.FAILED, "no handler for type: " + job.getType());
             return true;
         }
 
         Timer.Sample sample = Timer.start(meters);
+        Future<String> future = null;
         try {
-            Future<String> future = handlerExecutor.submit(() -> handler.get().handle(job));
+            future = handlerExecutor.submit(() -> handler.get().handle(job));
             String result = future.get(props.getWorker().getJobTimeoutSeconds(), TimeUnit.SECONDS);
-            store.markSuccess(job.getId(), result);
-            meters.counter("chronoforge.jobs", "outcome", "success").increment();
+            boolean applied = store.markSuccess(job.getId(), workerId, result);
+            meters.counter("chronoforge.jobs", "outcome", applied ? "success" : "lease_lost").increment();
+            if (!applied) {
+                log.warn("lost lease before marking job {} success (reaped mid-run?)", job.getId());
+            }
         } catch (TimeoutException e) {
-            handleFailure(job, "job timed out", true);
+            future.cancel(true); // interrupt the orphaned handler so it can't keep side-effecting
+            handleFailure(job, workerId, "job timed out", true);
         } catch (ExecutionException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             boolean retryable = !(cause instanceof PermanentException);
-            handleFailure(job, cause.getMessage(), retryable);
+            handleFailure(job, workerId, cause.getMessage(), retryable);
         } catch (InterruptedException e) {
+            if (future != null) {
+                future.cancel(true);
+            }
             Thread.currentThread().interrupt();
-            handleFailure(job, "worker interrupted", true);
+            handleFailure(job, workerId, "worker interrupted", true);
         } finally {
             sample.stop(meters.timer("chronoforge.job.duration"));
         }
         return true;
     }
 
-    private void handleFailure(Job job, String error, boolean retryable) {
+    private void handleFailure(Job job, String workerId, String error, boolean retryable) {
         if (retryable && job.getAttempts() < job.getMaxAttempts()) {
             long delayMs = retryPolicy.nextDelay(job.getAttempts() - 1).toMillis();
-            store.markForRetry(job.getId(), delayMs, error);
-            meters.counter("chronoforge.jobs", "outcome", "retried").increment();
-            log.info("job {} failed, retry in {}ms (attempt {}/{})",
-                    job.getId(), delayMs, job.getAttempts(), job.getMaxAttempts());
+            boolean applied = store.markForRetry(job.getId(), workerId, delayMs, error);
+            if (applied) {
+                meters.counter("chronoforge.jobs", "outcome", "retried").increment();
+                log.info("job {} failed, retry in {}ms (attempt {}/{})",
+                        job.getId(), delayMs, job.getAttempts(), job.getMaxAttempts());
+            } else {
+                meters.counter("chronoforge.jobs", "outcome", "lease_lost").increment();
+                log.warn("lost lease before scheduling retry for job {}", job.getId());
+            }
         } else {
-            JobStatus terminal = retryable ? JobStatus.DEAD_LETTERED : JobStatus.FAILED;
-            store.markTerminalFailure(job.getId(), terminal, error);
+            recordTerminal(job, workerId, retryable ? JobStatus.DEAD_LETTERED : JobStatus.FAILED, error);
+        }
+    }
+
+    private void recordTerminal(Job job, String workerId, JobStatus terminal, String error) {
+        boolean applied = store.markTerminalFailure(job.getId(), workerId, terminal, error);
+        if (applied) {
             String outcome = terminal == JobStatus.DEAD_LETTERED ? "dead_lettered" : "failed";
             meters.counter("chronoforge.jobs", "outcome", outcome).increment();
             log.warn("job {} -> {} ({})", job.getId(), terminal, error);
+        } else {
+            meters.counter("chronoforge.jobs", "outcome", "lease_lost").increment();
+            log.warn("lost lease before marking job {} terminal", job.getId());
         }
     }
 
@@ -159,9 +180,37 @@ public class JobWorker implements SmartLifecycle {
 
     @Override
     public void stop() {
+        drain();
+    }
+
+    @Override
+    public void stop(Runnable callback) {
+        drain();
+        callback.run();
+    }
+
+    /**
+     * Stop claiming new jobs, then give in-flight jobs a bounded window to finish and persist their
+     * terminal state. Anything still running past the budget is interrupted and re-queued (the
+     * reaper recovers it), so no job is lost. Budget stays within Spring's shutdown phase timeout.
+     */
+    private void drain() {
         running = false;
         if (pollExecutor != null) {
-            pollExecutor.shutdownNow();
+            long budget = Math.min(props.getWorker().getJobTimeoutSeconds(), 15);
+            pollExecutor.shutdown();
+            if (!awaitQuietly(pollExecutor, budget)) {
+                pollExecutor.shutdownNow();
+            }
+        }
+    }
+
+    private boolean awaitQuietly(ExecutorService ex, long seconds) {
+        try {
+            return ex.awaitTermination(seconds, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 

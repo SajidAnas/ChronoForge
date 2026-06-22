@@ -32,7 +32,7 @@ public class Reaper {
         if (!props.workerEnabled()) {
             return;
         }
-        int reclaimed = store.reapExpired();
+        int reclaimed = store.reapExpired(props.getReaper().getRequeueBackoffSeconds());
         if (reclaimed > 0) {
             meters.counter("chronoforge.jobs", "outcome", "reaped").increment(reclaimed);
             log.warn("reaper reclaimed {} job(s) from expired locks", reclaimed);

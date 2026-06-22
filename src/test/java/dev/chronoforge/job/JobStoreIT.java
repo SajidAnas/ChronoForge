@@ -138,7 +138,7 @@ class JobStoreIT {
         assertThat(expired).isPresent();
         assertThat(healthy).isPresent();
 
-        int reclaimed = store.reapExpired();
+        int reclaimed = store.reapExpired(0);
 
         assertThat(reclaimed).isEqualTo(1);
         assertThat(store.findById(expired.get().getId()).orElseThrow().getStatus())
@@ -153,7 +153,7 @@ class JobStoreIT {
         store.insertIfAbsent(j);
         store.claimNext("w", 30);
 
-        store.markSuccess(j.getId(), "{\"ok\":true}");
+        store.markSuccess(j.getId(), "w", "{\"ok\":true}");
 
         Job saved = store.findById(j.getId()).orElseThrow();
         assertThat(saved.getStatus()).isEqualTo(JobStatus.SUCCESS);
@@ -168,7 +168,7 @@ class JobStoreIT {
         store.insertIfAbsent(j);
         store.claimNext("w", 30);
 
-        store.markForRetry(j.getId(), 5000, "boom");
+        store.markForRetry(j.getId(), "w", 5000, "boom");
 
         Job saved = store.findById(j.getId()).orElseThrow();
         assertThat(saved.getStatus()).isEqualTo(JobStatus.PENDING);
@@ -183,7 +183,7 @@ class JobStoreIT {
         store.insertIfAbsent(j);
         store.claimNext("w", 30);
 
-        store.markTerminalFailure(j.getId(), JobStatus.DEAD_LETTERED, "permanent");
+        store.markTerminalFailure(j.getId(), "w", JobStatus.DEAD_LETTERED, "permanent");
 
         Job saved = store.findById(j.getId()).orElseThrow();
         assertThat(saved.getStatus()).isEqualTo(JobStatus.DEAD_LETTERED);
@@ -203,5 +203,37 @@ class JobStoreIT {
         Integer count = jdbc.queryForObject(
                 "SELECT count(*) FROM jobs WHERE idempotency_key = 'dup-key'", Integer.class);
         assertThat(count).isEqualTo(1);
+    }
+
+    @Test
+    void markSuccessRequiresLeaseOwnership() {
+        Job j = newJob();
+        store.insertIfAbsent(j);
+        store.claimNext("A", 30);
+
+        // A different worker cannot complete a job it does not hold the lease on.
+        assertThat(store.markSuccess(j.getId(), "B", "{\"ok\":1}")).isFalse();
+        assertThat(store.findById(j.getId()).orElseThrow().getStatus()).isEqualTo(JobStatus.RUNNING);
+
+        // The lease holder can.
+        assertThat(store.markSuccess(j.getId(), "A", "{\"ok\":1}")).isTrue();
+        assertThat(store.findById(j.getId()).orElseThrow().getStatus()).isEqualTo(JobStatus.SUCCESS);
+    }
+
+    @Test
+    void staleWorkerCannotClobberReclaimedJob() {
+        Job j = newJob();
+        j.setMaxAttempts(5);
+        store.insertIfAbsent(j);
+        store.claimNext("A", 30);
+
+        // A's lease expires; the reaper requeues the job and worker B claims it.
+        jdbc.update("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = ?", j.getId());
+        store.reapExpired(0);
+        store.claimNext("B", 30);
+
+        // A returns late and must NOT clobber B's in-flight job.
+        assertThat(store.markSuccess(j.getId(), "A", "{\"stale\":1}")).isFalse();
+        assertThat(store.findById(j.getId()).orElseThrow().getStatus()).isEqualTo(JobStatus.RUNNING);
     }
 }
