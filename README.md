@@ -7,7 +7,7 @@
 
 A **distributed job queue and scheduler** built on Java 21, Spring Boot, and PostgreSQL — no Redis, no broker. Workers atomically claim jobs with `SELECT … FOR UPDATE SKIP LOCKED`, and a visibility-timeout reaper guarantees **no acknowledged job is ever lost, even when a worker crashes mid-job**.
 
-> **Measured on a laptop (single Postgres, 16 virtual-thread workers):** ~**2,670 jobs/sec**, claim+execute+commit **p99 ≈ 18 ms**, **0 double-processed across 2,000 jobs** (exactly-once effect), and **0 lost across 50 simulated worker crashes** — all asserted by the test suite.
+> **Measured on a laptop (single Postgres, 16 virtual-thread workers):** ~**2,700 jobs/sec**, claim+execute+commit **p99 ≈ 15 ms**, **0 double-processed across 2,000 jobs** (exactly-once effect), and **0 lost across 50 simulated worker crashes** — all asserted by the test suite.
 
 ---
 
@@ -98,8 +98,8 @@ Reproduce with `./mvnw verify` (the numbers below are asserted by `BenchmarkIT` 
 
 | Metric | Result | How measured |
 |---|---|---|
-| Throughput | **~2,670 jobs/sec** | 2,000 jobs drained by 16 concurrent workers, single Postgres (Testcontainers), laptop |
-| Claim+execute+commit latency | **p50 ≈ 5 ms, p99 ≈ 18 ms** | per-`processOne` timing during the run |
+| Throughput | **~2,700 jobs/sec** | 2,000 jobs drained by 16 concurrent workers, single Postgres (Testcontainers), laptop |
+| Claim+execute+commit latency | **p50 ≈ 5 ms, p99 ≈ 15 ms** | per-`processOne` timing during the run |
 | Exactly-once | **0 / 2,000 double-processed** | `count(*) WHERE attempts > 1` after the drain |
 | Crash recovery | **0 / 50 lost** | claim-then-abandon 50 jobs, reaper reclaims, healthy worker finishes all |
 
@@ -114,7 +114,7 @@ Reproduce with `./mvnw verify` (the numbers below are asserted by `BenchmarkIT` 
 ./mvnw verify    # + Testcontainers integration tests (needs Docker)
 ```
 
-43 tests: retry-policy math, handler/registry/service logic, a `@WebMvcTest` API slice, the `SKIP LOCKED` claim engine (incl. a **300-job / 12-thread exactly-once concurrency test**), full worker lifecycle (success → retry → dead-letter → timeout), throughput benchmark, and crash recovery.
+47 tests: retry-policy math, handler/registry/service logic, a `@WebMvcTest` API slice, the `SKIP LOCKED` claim engine (incl. a **300-job / 12-thread exactly-once concurrency test** and lease-ownership tests), full worker lifecycle (success → retry → dead-letter → timeout), a poison-job dead-letter test, an end-to-end HTTP test, a throughput benchmark, and crash recovery.
 
 ---
 
